@@ -518,20 +518,39 @@ function renderTitle() {
 }
 function renderMap() {
   const avail = new Set(availableNodes().map((n) => n.id));
-  const rows = G.map.map((row, f) => `<div>
-    <div class="floorlabel">FLOOR ${f + 1}${f === 14 ? ' — THE FINAL AUDITOR' : ''}</div>
-    <div class="maprow">${row.map((n) => {
-      const m = NODE_META[n.type];
-      const cls = n.done ? 'done' : avail.has(n.id) ? 'avail' : '';
-      return `<button class="node ${cls} ${n.type === 'boss' ? 'boss' : ''}" data-act="node" data-id="${n.id}"
-        ${avail.has(n.id) ? '' : 'disabled'} title="${m.label} — floor ${f + 1}"
-        aria-label="${m.label}, floor ${f + 1}${avail.has(n.id) ? ', available' : ''}">${n.done ? '✓' : m.icon}<small>${m.label}</small></button>`;
-    }).join('')}</div></div>`).join('');
+  // Node coordinates on an 860x1110 canvas; SVG lines draw the branching
+  // routes so the road ahead (and the boss at its end) is visible at a glance.
+  const pos = new Map();
+  G.map.forEach((row, f) => row.forEach((n, i) => {
+    const col = row.length === 1 ? 1.5 : (i * 3) / (row.length - 1);
+    pos.set(n.id, { x: 130 + col * 200, y: (14 - f) * 74 + 42 });
+  }));
+  const lines = G.map.flat().flatMap((n) => n.next.map((id) => {
+    const a = pos.get(n.id), b = pos.get(id);
+    const hot = avail.has(id) && (n.done || !G.nodeId);
+    return `<line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}"
+      stroke="${hot ? '#ff8a3c' : n.done ? '#7dd87d' : '#5a4326'}" stroke-width="${hot ? 4 : 2.5}"
+      stroke-dasharray="${hot ? 'none' : '6 5'}" opacity="0.85"/>`;
+  })).join('');
+  const nodes = G.map.flatMap((row, f) => row.map((n) => {
+    const m = NODE_META[n.type], p = pos.get(n.id);
+    const cls = n.done ? 'done' : avail.has(n.id) ? 'avail' : '';
+    const size = n.type === 'boss' ? 76 : 58;
+    return `<button class="node ${cls} ${n.type === 'boss' ? 'boss' : ''}" data-act="node" data-id="${n.id}"
+      style="position:absolute;left:${p.x - size / 2}px;top:${p.y - size / 2}px"
+      ${avail.has(n.id) ? '' : 'disabled'} title="${m.label} — floor ${f + 1}"
+      aria-label="${m.label}, floor ${f + 1}${avail.has(n.id) ? ', available' : ''}">${n.done ? '✓' : m.icon}<small>${m.label}</small></button>`;
+  })).join('');
+  const labels = G.map.map((row, f) =>
+    `<div class="floorlabel" style="position:absolute;left:0;top:${(14 - f) * 74 + 30}px;width:86px;text-align:right">FLOOR ${f + 1}</div>`).join('');
   return `${topbar()}
-    <h2 style="text-align:center;color:var(--ember2);margin:12px 0 0">🗺️ Choose your road — floor ${G.floor + 1} of 15</h2>
+    <h2 style="text-align:center;color:var(--ember2);margin:12px 0 0">🗺️ Choose your road — floor ${G.floor + 1} of 15, boss at the top</h2>
     <p style="text-align:center;color:var(--muted);margin:4px">⚔️ combat · 👹 elite (relic) · 🔥 rest · 🛒 shop · ❓ event · 💎 treasure · 👁️ boss.
-    Glowing nodes are reachable. Plan a route: elites pay relics, rests heal or upgrade.</p>
-    <div class="mapwrap"><div class="mapgrid">${rows}</div></div>${logHtml()}`;
+    Orange routes lead to glowing reachable nodes. Plan a route: elites pay relics, rests heal or upgrade.</p>
+    <div class="mapwrap" style="width:860px;height:1110px;max-width:100%">
+      <svg width="860" height="1110" style="position:absolute;inset:0" aria-hidden="true">${lines}</svg>
+      ${labels}${nodes}
+    </div>${logHtml()}`;
 }
 function fighterHtml(e, idx) {
   const pct = Math.max(0, (e.hp / e.maxHp) * 100);
