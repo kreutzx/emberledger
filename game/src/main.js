@@ -3,8 +3,11 @@
 // dealing 6 damage to ALL enemies and applying 2 Ember. Build around it.
 // Run loop: branching 15-floor map -> combat/elite/rest/shop/event/treasure
 // -> card rewards, relics, potions, gold -> boss with phases -> score.
-import { CARDS, CARD_BY_ID, STARTER_DECK, RELICS, RELIC_BY_ID, POTIONS, POTION_BY_ID,
-  ENEMIES, ENEMY_BY_ID, EVENTS, NODE_META } from './data.js';
+import { CARDS, CARD_BY_ID, STARTER_DECK } from './card-pool.js';
+import { RELICS, RELIC_BY_ID, POTIONS, POTION_BY_ID } from './relic-pool.js';
+import { ENEMIES, ENEMY_BY_ID } from './enemy-roster.js';
+import { EVENTS, NODE_META } from './event-deck.js';
+import { fighterArt, merchantArt, arenaBackdrop } from './art.js';
 import { makeRng } from './rng.js';
 import { sfx, setMuted, isMuted } from './audio.js';
 import { loadMeta, saveMeta } from './storage.js';
@@ -127,20 +130,21 @@ function intentOf(e) {
 }
 function intentText(e) {
   const it = intentOf(e);
-  if (it.kind === 'atk') return `⚔️ ${it.v + e.str + DIFF[G.difficulty].enemyDmg}${it.hits > 1 ? `×${it.hits}` : ''}`;
-  if (it.kind === 'block') return `🛡️ Block ${it.v}`;
-  if (it.kind === 'buff') return `⬆️ +${it.v} Strength`;
-  return `⬇️ Weakens you`;
+  if (it.kind === 'atk') return `⚔️ Attack ${it.v + e.str + DIFF[G.difficulty].enemyDmg}${it.hits > 1 ? `×${it.hits}` : ''}`;
+  if (it.kind === 'block') return `🛡️ Blocks ${it.v}`;
+  if (it.kind === 'buff') return `⬆️ Buffs +${it.v} Str`;
+  return `⬇️ Debuffs you`;
 }
 function startCombat(type) {
   const rng = G.rng;
   G.combat = {
     type, enemies: pickEnemies(type), turn: 0, energy: 3, block: 0,
     drawPile: rng.shuffle(G.deck.map((c) => ({ ...c }))), hand: [], discard: [], exhaust: [],
-    str: hasRelic('coalheart') ? 1 : 0, dex: 0, thorns: hasRelic('spikecollar') ? 2 : 0,
+    str: hasRelic('coalheart') ? 1 : 0, dex: 0, thorns: hasRelic('spikecollar') ? 2 : 0, playedTurn: 0,
     regen: 0, weak: 0, vuln: 0, chain: 0, attacksPlayed: 0, firstAttack: true, over: false,
   };
   if (hasRelic('ironboots')) G.combat.block += 8;
+  if (hasRelic('waxseal')) for (const e of G.combat.enemies) e.weak += 1;
   screen = 'combat';
   log(type === 'boss' ? '<b>The Final Auditor</b> opens your ledger to the last page.'
     : type === 'elite' ? 'An <b>elite</b> blocks the way — relic on victory.'
@@ -152,10 +156,10 @@ function startTurn(first = false) {
   c.turn += 1;
   c.energy = 3 + (first && hasRelic('stormcell') ? 1 : 0)
     + (hasRelic('hourglass') && c.turn % 3 === 0 ? 1 : 0) + (c.energyBonus || 0);
-  c.chain = 0;
+  c.chain = 0; c.playedTurn = 0;
   if (!first) c.block = 0;
   if (c.regen) heal(c.regen);
-  const drawN = 5 + (first && hasRelic('lantern') ? 1 : 0);
+  const drawN = 5 + (first && hasRelic('lantern') ? 1 : 0) + (hasRelic('inkwell') && c.turn % 2 === 0 ? 1 : 0);
   drawCards(drawN);
   sfx.turn();
   render();
@@ -235,13 +239,19 @@ function playCard(handIdx, targetIdx = null) {
   log(`Played <b>${esc(cardName(inst))}</b>${target && (fx.dmg || fx.ember) ? ` on ${esc(target.name)}` : ''}.`);
   // EMBERCHAIN: every 3rd card (2nd with Crown of Ash) ignites all enemies.
   c.chain += 1;
+  const comboOn = c.playedTurn >= 2;
+  c.playedTurn += 1;
   const chainAt = hasRelic('crownash') ? 2 : 3;
+  let ignited = false;
   if (c.chain >= chainAt) {
-    c.chain = 0;
-    log('🔥 <b>EMBERCHAIN ignites!</b> 6 damage and 2 Ember to ALL enemies.');
+    c.chain = 0; ignited = true;
+    const chainDmg = 6 + (hasRelic('ashlens') ? 4 : 0);
+    log(`🔥 <b>EMBERCHAIN ignites!</b> ${chainDmg} damage and 2 Ember to ALL enemies.`);
+    floaters.push({ who: 'chain', text: '🔥 EMBERCHAIN!' });
     sfx.ember();
-    for (const e of alive) { damageEnemy(e, 6); e.ember += 2; }
+    for (const e of alive) { damageEnemy(e, chainDmg); e.ember += 2; }
   }
+  if (ignited && fx.chainDraw) drawCards(fx.chainDraw);
   if (fx.dmg) {
     let bonus = c.str;
     if (def.type === 'attack' && c.firstAttack && hasRelic('whetstone')) bonus += 4;
@@ -251,7 +261,11 @@ function playCard(handIdx, targetIdx = null) {
     }
     const hits = fx.hits || 1;
     const targets = fx.aoe ? c.enemies.filter((e) => !e.dead) : [target];
-    for (const t of targets) for (let h = 0; h < hits; h++) if (!t.dead) damageEnemy(t, fx.dmg + bonus);
+    for (const t of targets) {
+      let per = fx.dmg + bonus + (comboOn && fx.combo ? fx.combo : 0) + (fx.blockDmg ? c.block : 0);
+      if (fx.shatter && t.ember > 0) { per += t.ember * fx.shatter; log(`💥 Shatter consumes ${t.ember} Ember on <b>${esc(t.name)}</b>.`); t.ember = 0; }
+      for (let h = 0; h < hits; h++) if (!t.dead) damageEnemy(t, per);
+    }
     sfx.hit();
   }
   const statusTargets = fx.aoe ? c.enemies.filter((e) => !e.dead) : (target ? [target] : []);
@@ -280,7 +294,8 @@ function endTurn() {
   const c = G.combat;
   if (!c || c.over) return;
   selectedCard = null;
-  c.discard.push(...c.hand); c.hand = [];
+  const retained = c.hand.filter((inst) => cardFx(inst).retain);
+  c.discard.push(...c.hand.filter((inst) => !cardFx(inst).retain)); c.hand = retained;
   if (hasRelic('turtle')) c.block += 3;
   // Ember burns, then enemies act on their intents.
   for (const e of c.enemies) {
@@ -327,6 +342,7 @@ function checkCombatEnd() {
     if (type === 'boss') { endRun(true); return true; }
     let gold = G.rng.int(14, 26) + G.floor * 2 + (type === 'elite' ? 30 : 0);
     if (hasRelic('coinpurse')) gold = Math.floor(gold * 1.25);
+    if (hasRelic('debtbook')) gold += 12;
     G.gold += gold; G.score += 100 + G.floor * 25 + (type === 'elite' ? 150 : 0);
     sfx.gold();
     const choices = cardRewardChoices(hasRelic('goldenquill') ? 4 : 3, type === 'elite');
@@ -358,6 +374,8 @@ function gainRelic(id) {
   if (!id) return;
   G.relics.push(id);
   if (id === 'anchor') { G.maxHp += 10; heal(10); }
+  if (id === 'glassheart') { G.maxHp += 15; heal(15); }
+  if (id === 'brasskey') { G.gold += 90; }
   toast(`Relic: ${RELIC_BY_ID[id].name}`);
   log(`Gained relic <b>${RELIC_BY_ID[id].icon} ${esc(RELIC_BY_ID[id].name)}</b> — ${esc(RELIC_BY_ID[id].text)}`);
 }
@@ -375,6 +393,8 @@ function usePotion(idx) {
   if (id === 'ember' && alive[0]) alive[0].ember += 6;
   if (id === 'draw') drawCards(3);
   if (id === 'regen') c.regen += 3;
+  if (id === 'chain') for (const e of alive) damageEnemy(e, 6);
+  if (id === 'dex') c.dex += 2;
   log(`Used potion <b>${esc(POTION_BY_ID[id].name)}</b>.`);
   checkCombatEnd();
   render();
@@ -401,7 +421,8 @@ function openShop() {
   const disc = hasRelic('merchantseal') ? 0.8 : 1;
   const price = (base) => Math.round(base * disc);
   G.shop = {
-    cards: cardRewardChoices(4).map((id) => ({ id, price: price({ common: 45, uncommon: 70, rare: 130 }[CARD_BY_ID[id].rarity]), sold: false })),
+    cards: cardRewardChoices(4).map((id, i) => ({ id, sale: i === 1,
+      price: price(Math.round({ common: 45, uncommon: 70, rare: 130 }[CARD_BY_ID[id].rarity] * (i === 1 ? 0.7 : 1))), sold: false })),
     relic: randomRelic(), relicPrice: price(150), relicSold: false,
     potions: [G.rng.pick(POTIONS).id, G.rng.pick(POTIONS).id].map((id) => ({ id, price: price(50), sold: false })),
   };
@@ -430,6 +451,8 @@ function endRun(won) {
   G.score += G.floor * 100 + G.kills * 20 + G.gold + (won ? 1000 : 0);
   if (won) { meta.wins += 1; sfx.win(); } else sfx.lose();
   meta.bestScore = Math.max(meta.bestScore, G.score);
+  meta.history = [{ won, floor: G.floor + 1, score: G.score, seed: G.seed, diff: G.difficulty },
+    ...(meta.history || [])].slice(0, 5);
   meta.bestFloor = Math.max(meta.bestFloor, G.floor + 1);
   saveMeta(meta);
   screen = won ? 'win' : 'over';
@@ -442,7 +465,7 @@ function topbar() {
   if (!G) return '';
   const pct = Math.max(0, Math.min(100, (G.hp / G.maxHp) * 100));
   return `<div class="topbar">
-    <div class="brand">🔥 EMBERLEDGER<small>48 CARDS · 18 RELICS · 15 FLOORS</small></div>
+    <div class="brand">🔥 EMBERLEDGER<small>72 CARDS · 24 RELICS · 20 FOES · 15 FLOORS</small></div>
     <div class="stats">
       <span title="Health">❤️ <b>${G.hp}/${G.maxHp}</b> <span class="hpbar"><i style="width:${pct}%"></i></span></span>
       <span title="Gold">🪙 <b>${G.gold}</b></span>
@@ -474,6 +497,11 @@ function fxText(fx) {
   if (fx.maxHp) parts.push(`+${fx.maxHp} Max HP.`);
   if (fx.gold) parts.push(`+${fx.gold} gold.`);
   if (fx.selfHp) parts.push(`Lose ${fx.selfHp} HP.`);
+  if (fx.combo) parts.push(`Combo +${fx.combo}.`);
+  if (fx.shatter) parts.push(`Shatter ×${fx.shatter}.`);
+  if (fx.retain) parts.push('Retain.');
+  if (fx.blockDmg) parts.push('+ your Block.');
+  if (fx.chainDraw) parts.push(`Chain: draw ${fx.chainDraw}.`);
   if (fx.exhaust) parts.push('Exhaust.');
   return parts.join(' ');
 }
@@ -483,7 +511,7 @@ function cardHtml(inst, attrs = '', disabled = false, extraClass = '') {
   return `<button class="card ${def.type} ${extraClass}" ${attrs} ${disabled ? 'disabled' : ''}
     aria-label="${esc(cardName(inst))}, cost ${def.cost}, ${esc(text)}">
     <span class="cost">${def.cost}</span>
-    <span class="cicon">${def.icon}</span>
+    <span class="cart cart-${def.type}"><span class="cicon">${def.icon}</span></span>
     <span class="cname">${esc(cardName(inst))}</span>
     <span class="ctype">${def.type}</span>
     <span class="ctext">${esc(text)}</span>
@@ -496,12 +524,12 @@ function renderTitle() {
   return `<div class="hero">
     <h1>🔥 EMBERLEDGER</h1>
     <p class="sub">A roguelike deckbuilder of debt and fire. Climb a branching
-    15-floor vault, draft from <b>48 cards</b>, hoard <b>18 relics</b>, and face
+    15-floor vault, draft from <b>72 cards</b>, hoard <b>24 relics</b>, and face
     <b>The Final Auditor</b>. Every 3rd card you play triggers
     <b>EMBERCHAIN</b> — 6 damage and 2 Ember to ALL enemies.</p>
-    <div class="spec"><span>🂠 48 cards · rarities + upgrades</span><span>🏺 18 relics</span>
+    <div class="spec"><span>🂠 72 cards · Combo/Shatter/Retain</span><span>🏺 24 relics</span><span>👹 20 foes · 5 elites</span>
     <span>🗺️ 15-floor branching map</span><span>👹 elites + boss phases</span>
-    <span>🛒 shop · 🔥 rest · ❓ events · 💎 treasure</span><span>🧪 8 potions</span></div>
+    <span>🛒 shop · 🔥 rest · ❓ events · 💎 treasure</span><span>🧪 10 potions</span><span>❓ 12 events</span></div>
     <div class="row">
       <label>Difficulty <select id="diff">
         ${Object.entries(DIFF).map(([k, v]) => `<option value="${k}" ${meta.difficulty === k ? 'selected' : ''}>${v.label}</option>`).join('')}
@@ -509,21 +537,23 @@ function renderTitle() {
       <label>Seed <input type="text" id="seed" value="${esc(params.get('seed') || 'ember-' + Math.floor(Math.random() * 99999))}" size="14"></label>
       <button class="bigbtn" data-act="start">▶ Start Run</button>
       <button class="ghostbtn" data-act="help">How to play</button>
+      <button class="ghostbtn" data-act="codex">📖 Codex</button>
     </div>
     <p class="sub">Lifetime: ${meta.runs} runs · ${meta.wins} wins · best floor ${meta.bestFloor}/15 ·
     best score ${meta.bestScore} · ${meta.enemiesSlain} enemies slain · ${meta.cardsPlayed} cards played</p>
+    ${meta.history && meta.history.length ? `<p class="sub">Recent runs: ${meta.history.map((h) => `${h.won ? '🏆' : '☠️'} floor ${h.floor} · ${h.score} pts · seed ${esc(h.seed)}`).join(' &nbsp;|&nbsp; ')}</p>` : ''}
     <p class="sub">Keyboard: <span class="kbd">1</span>–<span class="kbd">9</span> play card ·
     <span class="kbd">E</span> end turn · <span class="kbd">D</span> deck · <span class="kbd">M</span> mute</p>
   </div>`;
 }
 function renderMap() {
   const avail = new Set(availableNodes().map((n) => n.id));
-  // Node coordinates on an 860x1110 canvas; SVG lines draw the branching
+  // Node coordinates on an 860x520 canvas (all 15 floors in one frame);
   // routes so the road ahead (and the boss at its end) is visible at a glance.
   const pos = new Map();
   G.map.forEach((row, f) => row.forEach((n, i) => {
     const col = row.length === 1 ? 1.5 : (i * 3) / (row.length - 1);
-    pos.set(n.id, { x: 130 + col * 200, y: (14 - f) * 74 + 42 });
+    pos.set(n.id, { x: 150 + col * 190, y: (14 - f) * 33 + 26 });
   }));
   const lines = G.map.flat().flatMap((n) => n.next.map((id) => {
     const a = pos.get(n.id), b = pos.get(id);
@@ -535,20 +565,20 @@ function renderMap() {
   const nodes = G.map.flatMap((row, f) => row.map((n) => {
     const m = NODE_META[n.type], p = pos.get(n.id);
     const cls = n.done ? 'done' : avail.has(n.id) ? 'avail' : '';
-    const size = n.type === 'boss' ? 76 : 58;
+    const size = n.type === 'boss' ? 52 : 36;
     return `<button class="node ${cls} ${n.type === 'boss' ? 'boss' : ''}" data-act="node" data-id="${n.id}"
       style="position:absolute;left:${p.x - size / 2}px;top:${p.y - size / 2}px"
       ${avail.has(n.id) ? '' : 'disabled'} title="${m.label} — floor ${f + 1}"
       aria-label="${m.label}, floor ${f + 1}${avail.has(n.id) ? ', available' : ''}">${n.done ? '✓' : m.icon}<small>${m.label}</small></button>`;
   })).join('');
   const labels = G.map.map((row, f) =>
-    `<div class="floorlabel" style="position:absolute;left:0;top:${(14 - f) * 74 + 30}px;width:86px;text-align:right">FLOOR ${f + 1}</div>`).join('');
+    `<div class="floorlabel" style="position:absolute;left:0;top:${(14 - f) * 33 + 16}px;width:86px;text-align:right">FLOOR ${f + 1}</div>`).join('');
   return `${topbar()}
     <h2 style="text-align:center;color:var(--ember2);margin:12px 0 0">🗺️ Choose your road — floor ${G.floor + 1} of 15, boss at the top</h2>
     <p style="text-align:center;color:var(--muted);margin:4px">⚔️ combat · 👹 elite (relic) · 🔥 rest · 🛒 shop · ❓ event · 💎 treasure · 👁️ boss.
     Orange routes lead to glowing reachable nodes. Plan a route: elites pay relics, rests heal or upgrade.</p>
-    <div class="mapwrap" style="width:860px;height:1110px;max-width:100%">
-      <svg width="860" height="1110" style="position:absolute;inset:0" aria-hidden="true">${lines}</svg>
+    <div class="mapwrap" style="width:860px;height:520px;max-width:100%">
+      <svg width="860" height="520" style="position:absolute;inset:0" aria-hidden="true">${lines}</svg>
       ${labels}${nodes}
     </div>${logHtml()}`;
 }
@@ -562,11 +592,11 @@ function fighterHtml(e, idx) {
     ${fl}
     <div><span class="intent ${it.kind === 'buff' ? 'buff' : it.kind === 'block' ? 'block' : ''}"
       title="Intent: what this enemy will do next">${e.dead ? '☠️ Dead' : intentText(e)}</span></div>
-    <div class="face">${e.icon}</div>
+    <div class="face">${fighterArt(e.id, e.tier === 'boss' ? 216 : 168)}</div>
     <div class="name">${esc(e.name)}${e.tier === 'boss' ? ` · Phase ${e.phase}` : ''}</div>
     <div class="ehp"><span class="hpbar" style="width:150px"><i style="width:${pct}%"></i></span></div>
     <div>❤️ <b>${Math.max(0, e.hp)}/${e.maxHp}</b>${e.block ? ` · 🛡️ ${e.block}` : ''}</div>
-    <div class="statuses">${e.ember ? `🔥 Ember ${e.ember} ` : ''}${e.vuln ? `🎯 Vuln ${e.vuln} ` : ''}${e.weak ? `🍂 Weak ${e.weak} ` : ''}${e.str ? `💪 Str ${e.str}` : ''}</div>
+    <div class="statuses">${e.ember ? `<span class="chip ember">🔥 Ember ${e.ember}</span>` : ''}${e.vuln ? `<span class="chip vuln">🎯 Vuln ${e.vuln}</span>` : ''}${e.weak ? `<span class="chip weak">🍂 Weak ${e.weak}</span>` : ''}${e.str ? `<span class="chip str">💪 Str ${e.str}</span>` : ''}</div>
   </div>`;
 }
 function renderCombat() {
@@ -576,19 +606,19 @@ function renderCombat() {
     `<span class="orb ${i < c.energy ? '' : 'off'}">${i < c.energy ? '⚡' : '·'}</span>`).join('');
   const fl = floaters.filter((f) => f.who === 'you').map((f) => `<span class="dmgnum">${f.text}</span>`).join('');
   return `${topbar()}
-  <div class="arena">
+  <div class="arena">${arenaBackdrop()}
     <div class="fighter">${fl}
       <div><span class="intent block">🛡️ Block ${c.block}</span></div>
-      <div class="face">🧑‍🎤</div>
+      <div class="face">${fighterArt('keeper', 178)}</div>
       <div class="name">You, the Ledger-Keeper</div>
       <div>❤️ <b>${G.hp}/${G.maxHp}</b></div>
-      <div class="statuses">${c.str ? `💪 Str ${c.str} ` : ''}${c.dex ? `👟 Dex ${c.dex} ` : ''}${c.thorns ? `🌵 Thorns ${c.thorns} ` : ''}${c.regen ? `🌿 Regen ${c.regen} ` : ''}${c.weak ? `🍂 Weak ${c.weak}` : ''}</div>
+      <div class="statuses">${c.str ? `<span class="chip str">💪 Str ${c.str}</span>` : ''}${c.dex ? `<span class="chip">👟 Dex ${c.dex}</span>` : ''}${c.thorns ? `<span class="chip">🌵 Thorns ${c.thorns}</span>` : ''}${c.regen ? `<span class="chip">🌿 Regen ${c.regen}</span>` : ''}${c.weak ? `<span class="chip weak">🍂 Weak ${c.weak}</span>` : ''}</div>
     </div>
     <div class="enemies">${c.enemies.map(fighterHtml).join('')}</div>
   </div>
   <div class="combatbar">
     <span class="energy" title="Energy: spend it to play cards">${orbs} Energy ${c.energy}</span>
-    <span class="chain" title="Emberchain: every ${chainAt}rd card ignites all enemies">🔥 EMBERCHAIN ${'●'.repeat(c.chain)}${'○'.repeat(Math.max(0, chainAt - c.chain))} (${c.chain}/${chainAt})</span>
+    <span class="chain ${c.chain === chainAt - 1 ? 'chain-hot' : ''}" title="Emberchain: every ${chainAt}rd card ignites all enemies">🔥 EMBERCHAIN ${'●'.repeat(c.chain)}${'○'.repeat(Math.max(0, chainAt - c.chain))} (${c.chain}/${chainAt})${c.chain === chainAt - 1 ? ' — NEXT CARD IGNITES!' : ''}</span>
     <span>Turn ${c.turn}</span>
     <button class="pile" data-act="pile" title="Draw pile">🂠 Draw ${c.drawPile.length}</button>
     <button class="pile" data-act="pile" title="Discard pile">♻️ Discard ${c.discard.length}</button>
@@ -617,10 +647,13 @@ function renderReward() {
 function renderShop() {
   const s = G.shop;
   return `${topbar()}<div class="panel" style="max-width:1120px">
-    <h2>🛒 The Merchant of Ashes <small style="font-size:16px;color:var(--muted)">— you have 🪙 ${G.gold}</small></h2>
+    <div class="shophead">${merchantArt(132)}<div>
+      <h2>🛒 The Merchant of Ashes <small style="font-size:16px;color:var(--muted)">— you have 🪙 ${G.gold}</small></h2>
+      <p class="speech">“Cards, relics, potions — and one <b>SALE</b> card at −30%, keeper. Thin your deck with removal, or fatten it with fire. Choose like the Auditor is watching. He is.”</p>
+    </div></div>
     <div class="choices">
       ${s.cards.map((item, i) => `<div>${cardHtml({ id: item.id, up: false }, `data-act="buy-card" data-i="${i}"`, item.sold || G.gold < item.price)}
-        <div style="text-align:center;font-size:17px">${item.sold ? 'SOLD' : `🪙 ${item.price}`}</div></div>`).join('')}
+        <div style="text-align:center;font-size:17px">${item.sold ? 'SOLD' : `${item.sale ? '<span class="sale">SALE −30%</span> ' : ''}🪙 ${item.price}`}</div></div>`).join('')}
     </div>
     <div class="choices">
       ${s.relic ? `<button class="choice" data-act="buy-relic" ${s.relicSold || G.gold < s.relicPrice ? 'disabled' : ''}>
@@ -684,11 +717,19 @@ function modalHtml() {
     <b>Ember</b> 🔥 burns at end of turn, <b>Strength</b> adds to every hit.</p>
     <p><b>🔥 EMBERCHAIN (the named mechanic):</b> every 3rd card you play in a turn ignites — 6 damage and
     2 Ember to ALL enemies. Cheap 0-cost cards are chain fuel; the Crown of Ash relic makes it every 2nd card.</p>
-    <p><b>Deckbuilding:</b> after combat, draft 1 of 3 cards (48 in the pool, common/uncommon/rare, all upgradable).
-    Elites and treasure give <b>relics</b> (18, permanent run bonuses). Shops sell cards/relics/potions and card
+    <p><b>Deckbuilding:</b> after combat, draft 1 of 3 cards (72 in the pool, common/uncommon/rare, all upgradable; Combo/Shatter/Retain/Chain keywords).
+    Elites and treasure give <b>relics</b> (24, permanent run bonuses). Shops sell cards/relics/potions and card
     removal; rests heal 30% or upgrade a card; events gamble HP for power. Skipping cards keeps your deck lean.</p>
     <p><b>Potions</b> (top bar, 3 slots) are free actions in combat. Seeds make runs reproducible —
     share a seed, race the same vault. Difficulty and meta stats persist between runs.</p>`;
+  } else if (modal === 'codex') {
+    body = `<h2>📖 Codex — 72 cards · 24 relics · 20 foes</h2>
+    <p><b>Keywords:</b> <b>Combo</b> pays off after 2+ cards in a turn · <b>Shatter</b> consumes Ember for burst ·
+    <b>Retain</b> stays in hand · <b>Chain</b> rewards the card that ignites EMBERCHAIN.</p>
+    <h3>Relics</h3><p>${RELICS.map((r) => `${r.icon} <b>${esc(r.name)}</b>`).join(' · ')}</p>
+    <h3>Foes</h3><p>${ENEMIES.map((e) => `${e.icon} <b>${esc(e.name)}</b> (${e.tier}, ${e.hp} HP)`).join(' · ')}</p>
+    <h3>Cards</h3><div class="deckgrid">${CARDS.filter((c) => c.rarity === 'rare').map((c) => cardHtml({ id: c.id, up: false }, '', true)).join('')}</div>
+    <p>Rare cards shown; ${CARDS.length} in the full pool. Lifetime: ${meta.runs} runs · ${meta.wins} wins · best score ${meta.bestScore}.</p>`;
   } else if (modal === 'deck' && G) {
     const sorted = [...G.deck].sort((a, b) => cardDef(a).cost - cardDef(b).cost || a.id.localeCompare(b.id));
     body = `<h2>🂠 Your deck (${G.deck.length} cards)</h2>
@@ -723,6 +764,7 @@ app.addEventListener('click', (ev) => {
   }
   else if (act === 'again') { G = null; screen = 'title'; render(); }
   else if (act === 'help') { modal = 'help'; render(); }
+  else if (act === 'codex') { modal = 'codex'; render(); }
   else if (act === 'deck') { modal = 'deck'; render(); }
   else if (act === 'pile') { modal = 'pile'; render(); }
   else if (act === 'mute') { meta.muted = !isMuted(); setMuted(meta.muted); saveMeta(meta); render(); }
@@ -795,8 +837,9 @@ function shotPreset(name) {
   G.floor = 6; G.gold = 187; G.hp = 54;
   G.deck.push({ id: 'fireball', up: true }, { id: 'rage', up: false }, { id: 'ignite', up: false },
     { id: 'flurry', up: true }, { id: 'wall', up: false }, { id: 'execute', up: false });
-  G.relics = ['coalheart', 'emberjar', 'lantern', 'coinpurse'];
+  G.relics = ['coalheart', 'emberjar', 'lantern', 'coinpurse', 'ashlens', 'waxseal'];
   G.potions = ['fire', 'heal', 'energy'];
+  G.deck.push({ id: 'shatter', up: false }, { id: 'grandfinale', up: false }, { id: 'heldbreath', up: true });
   if (name === 'map') {
     G.nodeId = G.map[5][0].id;
     G.map.slice(0, 6).forEach((row) => row.forEach((n) => { n.done = true; }));
@@ -805,22 +848,26 @@ function shotPreset(name) {
   if (name === 'shop') { openShop(); return; }
   if (name === 'boss') {
     G.floor = 14; startCombat('boss');
-    const c = G.combat;
-    c.enemies[0].ember = 5; c.enemies[0].vuln = 2; c.block = 14; c.str = 2; c.chain = 2;
-    c.hand = [{ id: 'execute', up: true }, { id: 'ignite', up: false }, { id: 'wall', up: false },
-      { id: 'flurry', up: true }, { id: 'focus', up: false }];
-    log('👁️ The Auditor reads your ledger aloud. <b>EMBERCHAIN</b> is one card from igniting.');
+    const c = G.combat, boss = c.enemies[0];
+    boss.phase = 2; boss.hp = 96; boss.str = 3; boss.block = 15;
+    boss.ember = 8; boss.vuln = 2; c.block = 14; c.str = 2; c.chain = 2; c.turn = 6;
+    c.hand = [{ id: 'vaultbreaker', up: false }, { id: 'shatter', up: true }, { id: 'wall', up: false },
+      { id: 'grandfinale', up: false }, { id: 'kindling', up: false }];
+    floaters = [{ who: boss.name, text: '-18' }];
+    log('👁️ <b>Phase 2:</b> the Auditor tears out a page (+3 Str, +15 Block). Shatter his 8 Ember — <b>EMBERCHAIN</b> ignites on your next card.');
     render(); return;
   }
   // default: combat cover — hand, energy, intents, deck all visible
   startCombat('elite');
   const c = G.combat;
-  c.enemies.push(makeEnemy('imp'), makeEnemy('bat'));
-  c.enemies[0].ember = 4; c.enemies[0].vuln = 2;
-  c.block = 11; c.str = 2; c.chain = 2; c.energy = 3;
-  c.hand = [{ id: 'fireball', up: true }, { id: 'twin', up: false }, { id: 'brace', up: true },
-    { id: 'ignite', up: false }, { id: 'jab', up: false }];
-  log('👹 Elite! Intents show ⚔️ — block, burn with Ember, and trigger <b>EMBERCHAIN</b> with your 3rd card.');
+  c.enemies = [makeEnemy('minotaur'), makeEnemy('imp'), makeEnemy('bat')];
+  c.enemies[0].hp = 68; c.enemies[0].ember = 6; c.enemies[0].vuln = 2;
+  c.enemies[1].hp = 21; c.enemies[1].ember = 3; c.enemies[2].weak = 1;
+  c.block = 11; c.str = 2; c.chain = 2; c.energy = 3; c.turn = 3;
+  c.hand = [{ id: 'fireball', up: true }, { id: 'shatter', up: false }, { id: 'brace', up: true },
+    { id: 'kindling', up: false }, { id: 'grandfinale', up: false }];
+  floaters = [{ who: c.enemies[0].name, text: '-12' }, { who: c.enemies[1].name, text: '🔥 -6' }];
+  log('👹 Elite Vault Minotaur! Read the <b>intents</b>, Shatter his Ember, and your next card ignites <b>EMBERCHAIN</b> on ALL enemies.');
   render();
 }
 if (params.get('shot')) shotPreset(params.get('shot'));
